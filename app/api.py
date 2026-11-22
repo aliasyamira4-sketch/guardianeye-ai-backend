@@ -1,0 +1,802 @@
+import os
+import logging
+import time
+import io
+import re
+import zipfile
+from pathlib import Path
+import firebase_admin
+from firebase_admin import credentials, messaging, firestore, auth
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+
+from fastapi.middleware.cors import CORSMiddleware
+
+from pydantic import BaseModel, Field
+
+import joblib
+
+import pandas as pd
+
+from pypdf import PdfReader
+
+from docx import Document
+
+from PIL import Image, UnidentifiedImageError
+
+
+
+from .feature_extraction import extract_features
+
+from dotenv import load_dotenv
+from google import genai
+
+# Load .env from the ai_backend root folder
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env", override=True)
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+gemini_client = (
+    genai.Client(api_key=GEMINI_API_KEY)
+    if GEMINI_API_KEY
+    else None
+)
+
+
+logging.basicConfig(level=logging.INFO)
+
+logger = logging.getLogger("guardianeye")
+
+
+
+app = FastAPI(
+
+    title="GuardianEye AI API",
+
+    description="AI-powered phishing and scam detection API",
+
+    version="1.0.0",
+
+)
+
+
+
+# Firebase Admin SDK
+
+if not firebase_admin._apps:
+
+    credential_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+
+    if not credential_path:
+
+        raise RuntimeError("Firebase credentials path is not configured.")
+
+    if not os.path.isfile(credential_path):
+
+        raise RuntimeError("Firebase credentials file was not found.")
+
+    cred = credentials.Certificate(credential_path)
+
+    firebase_admin.initialize_app(cred)
+
+
+
+db = firestore.client()
+
+
+
+# Admin authentication
+
+security = HTTPBearer(auto_error=False)
+
+
+
+
+
+def verify_admin(
+
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+
+):
+
+    if credentials is None:
+
+        raise HTTPException(status_code=401, detail="Missing Bearer authentication token.")
+
+    if credentials.scheme.lower() != "bearer":
+
+        raise HTTPException(status_code=401, detail="Authorization scheme must be Bearer.")
+
+
+
+    try:
+
+        decoded_token = auth.verify_id_token(
+
+            credentials.credentials,
+
+            check_revoked=False,
+
+        )
+
+        uid = decoded_token.get("uid")
+
+        if not uid:
+
+            raise HTTPException(status_code=401, detail="Firebase token does not contain a UID.")
+
+    except HTTPException:
+
+        raise
+
+    except Exception as exc:
+
+        logger.warning("Firebase token verification failed: %s", type(exc).__name__)
+
+        raise HTTPException(
+
+            status_code=401,
+
+            detail="Invalid or expired Firebase ID token. Please sign in again.",
+
+        ) from None
+
+
+
+    try:
+
+        user_doc = db.collection("users").document(uid).get()
+
+        if not user_doc.exists:
+
+            raise HTTPException(status_code=403, detail="User profile not found in Firestore.")
+
+        user_data = user_doc.to_dict() or {}
+
+        if user_data.get("role") != "admin":
+
+            raise HTTPException(status_code=403, detail="Admin access required.")
+
+        return uid
+
+    except HTTPException:
+
+        raise
+
+    except Exception as exc:
+
+        logger.error("Admin profile verification failed: %s", type(exc).__name__)
+
+        raise HTTPException(
+
+            status_code=500,
+
+            detail="Unable to verify admin profile in Firestore.",
+
+        ) from None
+
+
+
+
+
+# CORS
+
+app.add_middleware(
+
+    CORSMiddleware,
+
+    allow_origins=["*"],
+
+    allow_credentials=False,
+
+    allow_methods=["*"],
+
+    allow_headers=["*"],
+
+)
+
+
+
+# Load AI models
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+MODEL_DIR = os.path.join(BASE_DIR, "model")
+
+
+
+
+
+def load_model(filename):
+
+    path = os.path.join(MODEL_DIR, filename)
+
+    if not os.path.isfile(path):
+
+        raise RuntimeError(f"Required model file was not found: {filename}")
+
+    return joblib.load(path)
+
+
+
+
+
+url_model = load_model("phishing_url_model.pkl")
+
+message_vectorizer = load_model("message_tfidf_vectorizer.pkl")
+
+message_model = load_model("message_spam_model.pkl")
+
+
+
+
+
+# Request models
+
+class URLRequest(BaseModel):
+
+    url: str = Field(min_length=1, max_length=2048)
+
+
+
+
+
+class MessageRequest(BaseModel):
+
+    message: str = Field(min_length=1, max_length=10000)
+
+
+
+
+
+class NotificationRequest(BaseModel):
+
+    title: str = Field(min_length=1, max_length=80)
+
+    body: str = Field(min_length=1, max_length=500)
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+
+
+
+
+
+
+# Home
+@app.get("/")
+def home():
+    return {"message": "GuardianEye AI API is running"}
+
+
+# GuardianEye Generative AI Chatbot
+
+@app.post("/chat", tags=["AI Chat"])
+def chat_with_guardianeye(request: ChatRequest):
+    """
+    Answer cybersecurity questions using Gemini.
+    The response follows the language used by the user.
+
+    Temporary Gemini server/rate-limit errors are retried with
+    exponential backoff before a clear 503 response is returned.
+    """
+
+    if gemini_client is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini API key is not configured on the backend.",
+        )
+
+    user_message = request.message.strip()
+
+    if not user_message:
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty.",
+        )
+
+    system_instruction = """
+    You are GuardianEye AI, a cybersecurity assistant.
+
+    Help users understand:
+    - Phishing websites and suspicious URLs
+    - Scam and suspicious messages
+    - Fake job offers and fake scholarships
+    - Social media scams and online fraud
+    - Account security, passwords and OTP protection
+    - What to do after clicking a suspicious link
+
+    Respond in the same language used by the user.
+    Support English and Bahasa Melayu.
+    Explain things clearly and simply.
+
+    Format answers using Markdown when useful:
+    - Use **bold** for important terms.
+    - Use short headings and bullet points for steps or warning signs.
+    - Do not print Markdown markers unnecessarily around every sentence.
+    - Give a complete answer with a clear ending; do not stop mid-sentence.
+    - Prefer concise answers, usually 3 to 6 short paragraphs or bullet points.
+    - For simple definitions, explain the meaning and give one practical example.
+
+    Never claim a website or message is definitely safe
+    without sufficient evidence.
+
+    Advise users not to click suspicious links or share
+    OTPs, passwords or banking details.
+
+    If a user has shared banking details or lost money,
+    recommend contacting their bank and the relevant
+    authorities promptly.
+
+    Do not help users create phishing pages, steal credentials,
+    bypass security, or conduct cyberattacks.
+    """
+
+    # Retry only temporary service/rate-limit failures.
+    # Delays: 2 seconds, then 4 seconds (3 attempts total).
+    retryable_status_codes = {429, 500, 502, 503, 504}
+    max_attempts = 3
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = gemini_client.models.generate_content(
+                model="gemini-3.5-flash",
+                contents=user_message,
+                config={
+                    "system_instruction": system_instruction,
+                    "max_output_tokens": 1200,
+                    "temperature": 0.5,
+                },
+            )
+
+            answer = response.text
+
+            if not answer or not answer.strip():
+                logger.warning("Gemini returned an empty chat response.")
+                raise HTTPException(
+                    status_code=502,
+                    detail="The AI returned an empty response. Please try again.",
+                )
+
+            return {"reply": answer.strip()}
+
+        except HTTPException:
+            raise
+
+        except Exception as exc:
+            raw_status = (
+                getattr(exc, "status_code", None)
+                or getattr(exc, "code", None)
+            )
+
+            try:
+                status_code = int(raw_status)
+            except (TypeError, ValueError):
+                status_code = None
+
+            # The Google GenAI ServerError may expose the status
+            # through status_code. This fallback also handles versions
+            # where the exception only includes it in its message.
+            if status_code is None:
+                error_text = str(exc)
+                for candidate in retryable_status_codes:
+                    if re.search(rf"\b{candidate}\b", error_text):
+                        status_code = candidate
+                        break
+
+            is_retryable = status_code in retryable_status_codes
+
+            if is_retryable and attempt < max_attempts:
+                delay_seconds = 2 ** attempt
+                logger.warning(
+                    "Gemini temporarily unavailable (status=%s). "
+                    "Retrying attempt %s/%s in %s seconds.",
+                    status_code,
+                    attempt + 1,
+                    max_attempts,
+                    delay_seconds,
+                )
+                time.sleep(delay_seconds)
+                continue
+
+            logger.exception(
+                "GuardianEye Gemini request failed on attempt %s/%s "
+                "(status=%s): %s",
+                attempt,
+                max_attempts,
+                status_code,
+                type(exc).__name__,
+            )
+
+            if is_retryable:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "GuardianEye AI is temporarily busy. "
+                        "Please wait a moment and try again."
+                    ),
+                ) from None
+
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "GuardianEye AI could not process your request. "
+                    "Please try again later."
+                ),
+            ) from None
+
+# Predict URL
+
+@app.post("/predict")
+
+def predict_url(request: URLRequest):
+
+    url = request.url.strip().lower()
+
+    features = extract_features(url)
+
+    input_data = pd.DataFrame([features])
+
+    prediction = url_model.predict(input_data)[0]
+
+    probability = url_model.predict_proba(input_data)[0]
+
+    phishing_probability = float(probability[1])
+
+    safe_probability = float(probability[0])
+
+    result = "Potential Phishing" if prediction == 1 else "Safe"
+
+    safety_score = round(safe_probability * 100)
+
+    return {
+
+        "url": url,
+
+        "prediction": result,
+
+        "phishing_probability": round(phishing_probability, 2),
+
+        "safe_probability": round(safe_probability, 2),
+
+        "safety_score": safety_score,
+
+    }
+
+
+
+
+
+# Predict message
+
+@app.post("/predict-message")
+
+def predict_message(request: MessageRequest):
+
+    message = request.message.strip()
+
+    message_vector = message_vectorizer.transform([message])
+
+    prediction = message_model.predict(message_vector)[0]
+
+    probability = message_model.predict_proba(message_vector)[0]
+
+    spam_probability = float(probability[1])
+
+    safe_probability = float(probability[0])
+
+
+
+    if spam_probability >= 0.75:
+
+        result = "Potential Scam Message"
+
+    elif spam_probability >= 0.50:
+
+        result = "Suspicious Message"
+
+    else:
+
+        result = "Safe Message"
+
+
+
+    safety_score = round(safe_probability * 100)
+
+    return {
+
+        "message": message,
+
+        "prediction": result,
+
+        "spam_probability": round(spam_probability, 2),
+
+        "safe_probability": round(safe_probability, 2),
+
+        "safety_score": safety_score,
+
+    }
+
+
+
+
+
+# Admin send notification to all users
+
+@app.post("/admin/send-notification")
+
+def send_notification(
+
+    request: NotificationRequest,
+
+    admin_uid: str = Depends(verify_admin),
+
+):
+
+    try:
+
+        users = list(db.collection("users").stream())
+
+        token_to_users = {}
+
+
+
+        for user in users:
+
+            user_data = user.to_dict() or {}
+
+            token = user_data.get("fcm_token")
+
+            if isinstance(token, str) and token.strip():
+
+                token = token.strip()
+
+                token_to_users.setdefault(token, []).append(user.id)
+
+
+
+        tokens = list(token_to_users.keys())
+
+        if not tokens:
+
+            raise HTTPException(
+
+                status_code=404,
+
+                detail="No registered device tokens found.",
+
+            )
+
+
+
+        success_count = 0
+
+        failure_count = 0
+
+        invalid_tokens = []
+
+        successful_user_ids = set()
+
+
+
+        # FCM multicast supports up to 500 tokens per request.
+
+        for start in range(0, len(tokens), 500):
+
+            batch_tokens = tokens[start:start + 500]
+
+            message = messaging.MulticastMessage(
+
+                notification=messaging.Notification(
+
+                    title=request.title,
+
+                    body=request.body,
+
+                ),
+
+                tokens=batch_tokens,
+
+            )
+
+            response = messaging.send_each_for_multicast(message)
+
+            success_count += response.success_count
+
+            failure_count += response.failure_count
+
+
+
+            for index, send_response in enumerate(response.responses):
+
+                token = batch_tokens[index]
+
+                if send_response.success:
+
+                    successful_user_ids.update(token_to_users.get(token, []))
+
+                else:
+
+                    error = send_response.exception
+
+                    if isinstance(error, messaging.UnregisteredError):
+
+                        invalid_tokens.append(token)
+
+
+
+        # Save a notification document for each user with successful FCM send.
+
+        notification_docs_saved = 0
+
+        user_ids = list(successful_user_ids)
+
+        logger.info("Successful user IDs: %s", user_ids)
+
+        logger.info("Users to save notifications for: %s", len(user_ids))
+
+
+
+        for start in range(0, len(user_ids), 500):
+
+            user_batch = user_ids[start:start + 500]
+
+            firestore_batch = db.batch()
+
+            for user_id in user_batch:
+
+                notification_ref = db.collection("notifications").document()
+
+                firestore_batch.set(notification_ref, {
+
+                    "user_id": user_id,
+
+                    "title": request.title,
+
+                    "body": request.body,
+
+                    "read": False,
+
+                    "timestamp": firestore.SERVER_TIMESTAMP,
+
+                })
+
+            firestore_batch.commit()
+
+            notification_docs_saved += len(user_batch)
+
+
+
+        logger.info(
+
+            "Firestore notification records saved: %s",
+
+            notification_docs_saved,
+
+        )
+
+
+
+        # Remove tokens confirmed to be unregistered.
+
+        for token in invalid_tokens:
+
+            try:
+
+                matching_users = (
+
+                    db.collection("users")
+
+                    .where("fcm_token", "==", token)
+
+                    .stream()
+
+                )
+
+                for user in matching_users:
+
+                    user.reference.update({"fcm_token": firestore.DELETE_FIELD})
+
+            except Exception:
+
+                logger.warning("Could not clean up an unregistered FCM token.")
+
+
+
+        logger.info(
+
+            "Notification result: sent=%s failed=%s saved_records=%s",
+
+            success_count,
+
+            failure_count,
+
+            notification_docs_saved,
+
+        )
+
+        return {
+
+            "success": success_count > 0,
+
+            "message": "Notification sending completed.",
+
+            "total_devices": len(tokens),
+
+            "successful": success_count,
+
+            "failed": failure_count,
+
+            "notification_records_saved": notification_docs_saved,
+
+        }
+
+
+
+    except HTTPException:
+
+        raise
+
+    except Exception:
+
+        logger.exception("Notification sending failed")
+
+        raise HTTPException(
+
+            status_code=500,
+
+            detail="Failed to send notifications. Check backend logs.",
+
+        ) from None
+
+
+
+# File security scanning with OCR and document text analysis
+from .file_scan import scan_uploaded_file, MAX_FILE_BYTES
+
+
+@app.post("/scan-file", tags=["File Security"])
+async def scan_file(file: UploadFile = File(...)):
+    """Analyze supported documents and images using OCR and heuristic rules."""
+    filename = Path(file.filename or "").name
+
+    if not filename:
+        raise HTTPException(
+            status_code=400,
+            detail="A filename is required.",
+        )
+
+    data = await file.read(MAX_FILE_BYTES + 1)
+
+    if not data:
+        raise HTTPException(
+            status_code=400,
+            detail="The selected file is empty.",
+        )
+
+    if len(data) > MAX_FILE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds the 10 MB limit.",
+        )
+
+    try:
+        return scan_uploaded_file(
+            filename,
+            data,
+            message_model=message_model,
+            message_vectorizer=message_vectorizer,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from None
+    except Exception:
+        logger.exception("File analysis failed")
+        raise HTTPException(
+            status_code=500,
+            detail="File analysis failed. Check backend logs.",
+        ) from None

@@ -1,0 +1,11 @@
+url,label
+https://google.com,0
+https://youtube.com,0
+https://microsoft.com,0
+https://github.com,0
+https://wikipedia.org,0
+https://example.com,0
+http://192.168.1.100/login/verify,1
+https://example.com/login/verify-account,1
+https://example.com/free-gift-winner/claim,1
+https://example.com/account/password-update,1

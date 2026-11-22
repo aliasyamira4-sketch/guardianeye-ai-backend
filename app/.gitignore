@@ -1,0 +1,10 @@
+```gitignore
+# Firebase Admin credentials
+*firebase-adminsdk*.json
+*serviceAccount*.json
+
+# Python environment
+venv/
+__pycache__/
+.env
+```

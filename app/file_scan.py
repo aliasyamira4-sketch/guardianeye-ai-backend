@@ -1,7 +1,7 @@
-
 import io
 import re
 import zipfile
+import shutil
 from pathlib import Path
 
 import pytesseract
@@ -14,9 +14,17 @@ from docx import Document
 # TESSERACT OCR CONFIGURATION
 # ==========================================
 
-pytesseract.pytesseract.tesseract_cmd = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-)
+# Automatically detect Tesseract.
+# Works on Render/Linux when tesseract-ocr is installed.
+tesseract_path = shutil.which("tesseract")
+
+if tesseract_path:
+    pytesseract.pytesseract.tesseract_cmd = tesseract_path
+else:
+    # Windows fallback
+    pytesseract.pytesseract.tesseract_cmd = (
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    )
 
 
 # ==========================================
@@ -33,7 +41,7 @@ ALLOWED_EXTENSIONS = {
     ".txt",
     ".png",
     ".jpg",
-    ".jpeg"
+    ".jpeg",
 }
 
 
@@ -45,35 +53,38 @@ RULES = [
     (
         r"\b(password|verify your account|account suspended|confirm your identity)\b",
         "Requests account credentials or identity verification",
-        20
+        20,
     ),
     (
         r"\b(urgent|immediately|act now|within 24 hours|final warning)\b",
         "Uses urgent or pressuring language",
-        10
+        10,
     ),
     (
         r"\b(prize|winner|claim your reward|free money|you have won)\b",
         "Contains a possible prize or reward lure",
-        15
+        15,
     ),
     (
         r"\b(enable macros|disable antivirus|turn off antivirus)\b",
         "Encourages potentially unsafe security actions",
-        25
+        25,
     ),
     (
         r"\b(send money|bank details|credit card details|one-time password|OTP)\b",
         "Requests financial or sensitive information",
-        20
+        20,
     ),
 ]
 
 
-# Detect URLs in extracted text
+# ==========================================
+# URL DETECTION
+# ==========================================
+
 URL_PATTERN = re.compile(
     r"""https?://[^\s<>"']+|www\.[^\s<>"']+""",
-    re.IGNORECASE
+    re.IGNORECASE,
 )
 
 
@@ -87,75 +98,94 @@ def extract_document_text(filename: str, data: bytes) -> str:
 
     # TEXT FILE
     if extension == ".txt":
+
         return data.decode(
             "utf-8-sig",
-            errors="replace"
+            errors="replace",
         )[:MAX_TEXT_CHARS]
 
     # PDF FILE
     if extension == ".pdf":
 
-        reader = PdfReader(
-            io.BytesIO(data),
-            strict=False
-        )
-
-        if reader.is_encrypted:
-            raise ValueError(
-                "Encrypted PDF is not supported."
+        try:
+            reader = PdfReader(
+                io.BytesIO(data),
+                strict=False,
             )
 
-        extracted_text = "\n".join(
-            page.extract_text() or ""
-            for page in reader.pages[:50]
-        )
+            if reader.is_encrypted:
+                raise ValueError(
+                    "Encrypted PDF is not supported."
+                )
 
-        return extracted_text[:MAX_TEXT_CHARS]
+            extracted_text = "\n".join(
+                page.extract_text() or ""
+                for page in reader.pages[:50]
+            )
+
+            return extracted_text[:MAX_TEXT_CHARS]
+
+        except ValueError:
+            raise
+
+        except Exception as exc:
+            raise ValueError(
+                "Could not read this PDF file."
+            ) from exc
 
     # WORD DOCUMENT
     if extension == ".docx":
 
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
 
-            names = archive.namelist()
+                names = archive.namelist()
 
-            # Check for macro-related content
-            if any(
-                name.lower().endswith("vbaproject.bin")
-                for name in names
-            ):
-                raise ValueError(
-                    "Macro-related content detected."
-                )
-
-            # Check embedded objects
-            if any(
-                name.startswith("word/embeddings/")
-                for name in names
-            ):
-                raise ValueError(
-                    "Embedded objects detected. Manual review is recommended."
-                )
-
-        document = Document(io.BytesIO(data))
-
-        parts = [
-            paragraph.text
-            for paragraph in document.paragraphs
-        ]
-
-        # Extract table content
-        for table in document.tables:
-
-            for row in table.rows:
-
-                parts.append(
-                    " ".join(
-                        cell.text for cell in row.cells
+                # Check for macro-related content
+                if any(
+                    name.lower().endswith("vbaproject.bin")
+                    for name in names
+                ):
+                    raise ValueError(
+                        "Macro-related content detected."
                     )
-                )
 
-        return "\n".join(parts)[:MAX_TEXT_CHARS]
+                # Check embedded objects
+                if any(
+                    name.startswith("word/embeddings/")
+                    for name in names
+                ):
+                    raise ValueError(
+                        "Embedded objects detected. Manual review is recommended."
+                    )
+
+            document = Document(io.BytesIO(data))
+
+            parts = [
+                paragraph.text
+                for paragraph in document.paragraphs
+            ]
+
+            # Extract table content
+            for table in document.tables:
+
+                for row in table.rows:
+
+                    parts.append(
+                        " ".join(
+                            cell.text for cell in row.cells
+                        )
+                    )
+
+            return "\n".join(parts)[:MAX_TEXT_CHARS]
+
+        except ValueError:
+            raise
+
+        except Exception as exc:
+            raise ValueError(
+                "Could not read this Word document."
+            ) from exc
 
     raise ValueError(
         "Unsupported document format."
@@ -194,21 +224,21 @@ def extract_image_text(data: bytes):
                 image,
                 lang="eng",
                 config="--psm 3",
-                timeout=20
+                timeout=20,
             )
 
             return text[:MAX_TEXT_CHARS], {
                 "image_info": {
                     "image_format": image_format,
                     "width": width,
-                    "height": height
+                    "height": height,
                 }
             }
 
     except pytesseract.TesseractNotFoundError as exc:
 
         raise ValueError(
-            "Tesseract OCR was not found. Check its installation path."
+            "Tesseract OCR was not found. Check its installation."
         ) from exc
 
     except pytesseract.TesseractError as exc:
@@ -219,7 +249,7 @@ def extract_image_text(data: bytes):
 
     except (
         UnidentifiedImageError,
-        OSError
+        OSError,
     ) as exc:
 
         raise ValueError(
@@ -242,7 +272,7 @@ def analyze_text(text: str) -> dict:
         if re.search(
             pattern,
             text,
-            re.IGNORECASE
+            re.IGNORECASE,
         ) and description not in findings:
 
             findings.append(description)
@@ -263,7 +293,7 @@ def analyze_text(text: str) -> dict:
 
         score += min(
             10,
-            len(urls) * 5
+            len(urls) * 5,
         )
 
     score = min(score, 100)
@@ -334,7 +364,9 @@ def analyze_text(text: str) -> dict:
 
 def scan_uploaded_file(
     filename: str,
-    data: bytes
+    data: bytes,
+    message_model=None,
+    message_vectorizer=None,
 ) -> dict:
 
     extension = Path(filename).suffix.lower()
@@ -374,7 +406,7 @@ def scan_uploaded_file(
 
         text = extract_document_text(
             filename,
-            data
+            data,
         )
 
         method = "document_text_plus_rule_based_analysis"
@@ -394,6 +426,9 @@ def scan_uploaded_file(
                 ),
             }
 
+    # Analyze extracted text
+    analysis = analyze_text(text)
+
     # Return scan results
     return {
         "filename": Path(filename).name,
@@ -401,5 +436,5 @@ def scan_uploaded_file(
         "file_size_bytes": len(data),
         "analysis_method": method,
         **metadata,
-        **analyze_text(text),
+        **analysis,
     }

@@ -497,29 +497,61 @@ def chat_with_guardianeye(request: ChatRequest):
 @app.post("/predict")
 def predict_url(request: URLRequest):
 
+    from urllib.parse import urlsplit, urlunsplit
+
+    # Get submitted URL
     url = request.url.strip().lower()
 
+    # Check URL format
+    parsed = urlsplit(url)
+
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a valid URL starting with http:// or https://"
+        )
+
+    # Normalize root URL
+    # Add trailing slash only when URL has no path
+    if parsed.path == "":
+        url = urlunsplit((
+            parsed.scheme,
+            parsed.netloc,
+            "/",
+            parsed.query,
+            parsed.fragment
+        ))
+
+    # Extract URL features
     features = extract_features(url)
 
     input_data = pd.DataFrame([features])
 
+    # Predict URL
     prediction = url_model.predict(input_data)[0]
 
     probability = url_model.predict_proba(input_data)[0]
 
-    phishing_probability = float(probability[1])
+    # Get probability according to actual model classes
+    classes = list(url_model.classes_)
 
-    safe_probability = float(probability[0])
+    phishing_probability = float(
+        probability[classes.index(1)]
+    )
 
+    safe_probability = float(
+        probability[classes.index(0)]
+    )
+
+    # Determine prediction result
     result = (
         "Potential Phishing"
         if prediction == 1
         else "Safe"
     )
 
-    safety_score = round(
-        safe_probability * 100
-    )
+    # Calculate safety score
+    safety_score = round(safe_probability * 100)
 
     return {
         "url": url,

@@ -6,6 +6,7 @@ python-multipart
 pydantic
 google-genai
 python-dotenv
+tldextract
 
 # AI model dependencies - match local versions
 joblib==1.5.3

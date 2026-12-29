@@ -1,4 +1,3 @@
-
 import os
 import logging
 import time
@@ -26,7 +25,10 @@ import pandas as pd
 from dotenv import load_dotenv
 from google import genai
 
-from .feature_extraction import extract_features
+from scipy.sparse import hstack, csr_matrix
+from urllib.parse import urlparse, urlsplit, urlunsplit
+
+from .feature_extraction_v5 import extract_features
 from .file_scan import scan_uploaded_file, MAX_FILE_BYTES
 
 
@@ -222,9 +224,21 @@ def load_model(filename):
     return joblib.load(path)
 
 
-# URL MODEL - ORIGINAL MODEL
+# URL MODEL - HYBRID V9
 url_model = load_model(
-    "phishing_url_model.pkl"
+    "phishing_hybrid_model_v9.pkl"
+)
+
+hostname_vectorizer = load_model(
+    "hostname_vectorizer_v9.pkl"
+)
+
+path_vectorizer = load_model(
+    "path_vectorizer_v9.pkl"
+)
+
+numeric_scaler = load_model(
+    "numeric_scaler_v9.pkl"
 )
 
 
@@ -497,12 +511,8 @@ def chat_with_guardianeye(request: ChatRequest):
 @app.post("/predict")
 def predict_url(request: URLRequest):
 
-    from urllib.parse import urlsplit, urlunsplit
-
-    # Get submitted URL
     url = request.url.strip().lower()
 
-    # Check URL format
     parsed = urlsplit(url)
 
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -511,8 +521,6 @@ def predict_url(request: URLRequest):
             detail="Please enter a valid URL starting with http:// or https://"
         )
 
-    # Normalize root URL
-    # Add trailing slash only when URL has no path
     if parsed.path == "":
         url = urlunsplit((
             parsed.scheme,
@@ -522,48 +530,71 @@ def predict_url(request: URLRequest):
             parsed.fragment
         ))
 
-    # Extract URL features
-    features = extract_features(url)
+    try:
+        parsed_url = urlparse(url)
 
-    input_data = pd.DataFrame([features])
+        hostname = (parsed_url.hostname or "").lower()
+        path = (parsed_url.path or "/").lower()
 
-    # Predict URL
-    prediction = url_model.predict(input_data)[0]
+        hostname_features = hostname_vectorizer.transform([hostname])
+        path_features = path_vectorizer.transform([path])
 
-    probability = url_model.predict_proba(input_data)[0]
+        numeric_features = pd.DataFrame([
+            extract_features(url)
+        ])
 
-    # Get probability according to actual model classes
-    classes = list(url_model.classes_)
+        numeric_features = numeric_features.drop(
+            columns=["label", "has_www"],
+            errors="ignore"
+        )
 
-    phishing_probability = float(
-        probability[classes.index(1)]
-    )
+        numeric_scaled = numeric_scaler.transform(numeric_features)
 
-    safe_probability = float(
-        probability[classes.index(0)]
-    )
+        combined_features = hstack([
+            hostname_features,
+            path_features,
+            csr_matrix(numeric_scaled)
+        ])
 
-    # Determine prediction result
-    result = (
-        "Potential Phishing"
-        if prediction == 1
-        else "Safe"
-    )
+        prediction = url_model.predict(combined_features)[0]
+        probabilities = url_model.predict_proba(combined_features)[0]
 
-    # Calculate safety score
-    safety_score = round(safe_probability * 100)
+        classes = list(url_model.classes_)
 
-    return {
-        "url": url,
-        "prediction": result,
-        "phishing_probability": round(
-            phishing_probability, 2
-        ),
-        "safe_probability": round(
-            safe_probability, 2
-        ),
-        "safety_score": safety_score
-    }
+        phishing_probability = float(
+            probabilities[classes.index(1)]
+        )
+
+        safe_probability = float(
+            probabilities[classes.index(0)]
+        )
+
+        result = (
+            "Potential Phishing"
+            if prediction == 1
+            else "Safe"
+        )
+
+        safety_score = round(safe_probability * 100)
+
+        return {
+            "url": url,
+            "prediction": result,
+            "phishing_probability": round(phishing_probability, 2),
+            "safe_probability": round(safe_probability, 2),
+            "safety_score": safety_score
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("V9 URL prediction failed")
+
+        raise HTTPException(
+            status_code=500,
+            detail="URL detection failed. Please try again."
+        ) from None
 
 
 # ==========================================

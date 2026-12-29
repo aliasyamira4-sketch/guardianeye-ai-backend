@@ -288,6 +288,34 @@ class NotificationRequest(BaseModel):
     )
 
 
+class SecurityAlertRequest(BaseModel):
+
+    title: str = Field(
+        min_length=1,
+        max_length=80
+    )
+
+    body: str = Field(
+        min_length=1,
+        max_length=500
+    )
+
+    type: str = Field(
+        min_length=1,
+        max_length=50
+    )
+
+    detected_content: str = Field(
+        default="",
+        max_length=2048
+    )
+
+    severity: str = Field(
+        default="medium",
+        max_length=20
+    )
+
+
 class ChatRequest(BaseModel):
 
     message: str = Field(
@@ -845,6 +873,142 @@ def send_notification(
         raise HTTPException(
             status_code=500,
             detail="Failed to send notifications. Check backend logs."
+        ) from None
+
+
+# ==========================================
+# SEND SECURITY ALERT TO ONE USER
+# ==========================================
+
+@app.post("/send-security-alert", tags=["Security Notifications"])
+def send_security_alert(
+    request: SecurityAlertRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing Bearer authentication token."
+        )
+
+    if credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=401,
+            detail="Authorization scheme must be Bearer."
+        )
+
+    try:
+        decoded_token = auth.verify_id_token(
+            credentials.credentials,
+            check_revoked=False
+        )
+
+        uid = decoded_token.get("uid")
+
+        if not uid:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid Firebase user token."
+            )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.warning("Security alert authentication failed.")
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired Firebase ID token."
+        ) from None
+
+    user_ref = db.collection("users").document(uid)
+
+    try:
+        user_doc = user_ref.get()
+
+        if not user_doc.exists:
+            raise HTTPException(
+                status_code=404,
+                detail="User profile not found."
+            )
+
+        user_data = user_doc.to_dict() or {}
+        token = user_data.get("fcm_token")
+
+        if not isinstance(token, str) or not token.strip():
+            raise HTTPException(
+                status_code=404,
+                detail="FCM device token not found."
+            )
+
+        notification_ref = db.collection("notifications").document()
+
+        notification_ref.set({
+            "user_id": uid,
+            "title": request.title,
+            "body": request.body,
+            "type": request.type,
+            "detected_content": request.detected_content,
+            "severity": request.severity,
+            "is_read": False,
+            "created_at": firestore.SERVER_TIMESTAMP
+        })
+
+        message = messaging.Message(
+            token=token.strip(),
+            notification=messaging.Notification(
+                title=request.title,
+                body=request.body
+            ),
+            data={
+                "type": request.type,
+                "severity": request.severity,
+                "detected_content": request.detected_content,
+                "notification_id": notification_ref.id
+            },
+            android=messaging.AndroidConfig(
+                priority="high",
+                notification=messaging.AndroidNotification(
+                    channel_id="guardianeye_alerts",
+                    sound="default"
+                )
+            )
+        )
+
+        message_id = messaging.send(message)
+
+        return {
+            "success": True,
+            "message": "Security alert sent successfully.",
+            "notification_id": notification_ref.id,
+            "message_id": message_id
+        }
+
+    except HTTPException:
+        raise
+
+    except messaging.UnregisteredError:
+        try:
+            user_ref.update({
+                "fcm_token": firestore.DELETE_FIELD
+            })
+        except Exception:
+            logger.warning("Could not remove invalid FCM token.")
+
+        logger.warning("Unregistered FCM token for user %s.", uid)
+
+        raise HTTPException(
+            status_code=410,
+            detail="FCM device token is no longer registered."
+        ) from None
+
+    except Exception:
+        logger.exception("Security alert delivery failed.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to send security alert."
         ) from None
 
 
